@@ -50,6 +50,8 @@ struct StationPicture {
     std::string name;
     uint64_t asset = 0;      // the key the station's place on the wheel asks for (that of the picture's name)
     bool done = false;       // loaded, or its fallback (Custom's logo) bound
+    int index = 0;           // your station n
+    uint64_t cover = 0;      // the cover bound over its logo (0 = none)
 };
 std::vector<StationPicture> g_stations;
 int g_station_failed = 0;
@@ -61,6 +63,14 @@ bool g_ui_off = false;       // this VISE has no pictures: the plugin's own logo
 double g_timer = 0, g_ui_wait = 0;
 uint64_t g_bound = 0;        // the picture on Custom's logo now (0 = the game's own)
 int g_release_tries = 0;
+
+// The playing song's cover as a wheel picture. Two slots take turns, so the old picture stays up
+// until the new one is loaded and bound.
+std::shared_ptr<const CoverImage> g_cover_want, g_cover_have;
+int g_cover_station = 0, g_cover_slot = 0;
+Picture g_cover_pic[2];
+uint64_t g_cover_key = 0;        // the loaded cover (0 = none)
+std::wstring g_cover_dir;
 
 #define LOG(...) do { if (g_log) g_log(__VA_ARGS__); } while (0)
 
@@ -247,11 +257,95 @@ bool load(Picture& p)
     return false;
 }
 
+// 24-bit BMP, which square_jpeg reads like any other picture file.
+bool write_bmp(const std::wstring& to, const CoverImage& c)
+{
+    if (c.w <= 0 || c.h <= 0 || c.rgba.size() < (size_t)c.w * c.h * 4) return false;
+    const uint32_t row = ((uint32_t)c.w * 3 + 3) & ~3u;
+    BITMAPFILEHEADER fh{};
+    BITMAPINFOHEADER ih{};
+    fh.bfType = 0x4D42;
+    fh.bfOffBits = sizeof fh + sizeof ih;
+    fh.bfSize = fh.bfOffBits + row * c.h;
+    ih.biSize = sizeof ih;
+    ih.biWidth = c.w;
+    ih.biHeight = c.h;   // bottom-up
+    ih.biPlanes = 1;
+    ih.biBitCount = 24;
+    std::vector<uint8_t> px((size_t)row * c.h, 0);
+    for (int y = 0; y < c.h; ++y)
+        for (int x = 0; x < c.w; ++x) {
+            const uint8_t* s = &c.rgba[((size_t)y * c.w + x) * 4];
+            uint8_t* d = &px[(size_t)(c.h - 1 - y) * row + x * 3];
+            d[0] = s[2]; d[1] = s[1]; d[2] = s[0];
+        }
+    FILE* f = _wfopen(to.c_str(), L"wb");
+    if (!f) return false;
+    bool ok = fwrite(&fh, sizeof fh, 1, f) == 1 && fwrite(&ih, sizeof ih, 1, f) == 1 &&
+              fwrite(px.data(), 1, px.size(), f) == px.size();
+    return fclose(f) == 0 && ok;
+}
+
+// Loads a new cover into VISE when the song's picture changes. The old one is released by
+// cover_release_old, after the wheel has been bound to the new one.
+void cover_update()
+{
+    if (g_cover_want == g_cover_have) return;
+    if (!g_cover_want) { g_cover_have.reset(); g_cover_key = 0; return; }
+    const int slot = g_cover_slot ^ 1;
+    Picture& p = g_cover_pic[slot];
+    if (p.key) return;   // still to be released
+    const std::wstring stem = g_cover_dir + L"cover-" + std::to_wstring(slot);
+    p.source = stem + L".bmp";
+    p.file = stem + L".jpg";
+    p.name = slot ? "gta6cr_cover_1" : "gta6cr_cover_0";
+    p.failed = false;
+    CreateDirectoryW(g_cover_dir.substr(0, g_cover_dir.size() - 1).c_str(), nullptr);
+    DeleteFileW(p.file.c_str());
+    const bool ok = write_bmp(p.source, *g_cover_want) && load(p);
+    DeleteFileW(p.source.c_str());
+    if (ok) {
+        g_cover_slot = slot;
+        g_cover_key = p.key;
+        g_cover_have = g_cover_want;
+    } else if (p.failed) {   // this song keeps the station's logo
+        g_cover_key = 0;
+        g_cover_have = g_cover_want;
+    }
+}
+
+void cover_release_old()
+{
+    for (int i = 0; i < 2; ++i) {
+        Picture& p = g_cover_pic[i];
+        if (!p.key || p.key == g_cover_key || p.key == g_bound) continue;
+        bool in_use = false;
+        for (const StationPicture& s : g_stations) in_use = in_use || s.cover == p.key;
+        if (!in_use && g_ui.picture_release(g_ui.ctx, p.key) == VISE_OK) {
+            p.key = 0;
+            DeleteFileW(p.file.c_str());
+        }
+    }
+}
+
+// Your stations: the cover over the playing one's logo, the logo back on the others.
+void show_station_covers()
+{
+    for (size_t i = 0; i < g_stations.size(); ++i) {
+        StationPicture& s = g_stations[i];
+        if (!s.p.key) continue;   // it shows Custom's logo (or isn't loaded yet)
+        const uint64_t want = s.index == g_cover_station ? g_cover_key : 0;
+        if (want == s.cover) continue;
+        if (g_ui.picture_bind(g_ui.ctx, s.asset, want) == VISE_OK) s.cover = want;
+    }
+}
+
 // Puts the right picture on Custom's logo: the off logo while Custom isn't playing, else Custom's logo.
 void show(bool off)
 {
     uint64_t want = 0;
     if (off && g_has_off && load(g_off)) want = g_off.key;
+    else if (!off && !g_cover_station && g_cover_key) want = g_cover_key;
     else if (load(g_on)) want = g_on.key;
     if (g_on.failed) {   // Custom's logo can't come from VISE: the plugin's own hook takes over
         if (g_bound && g_ui.picture_bind(g_ui.ctx, kCustomLogoAsset, 0) == VISE_OK) g_bound = 0;
@@ -309,6 +403,10 @@ bool logo_pictures_start(LogFn log, const std::wstring& logo, const std::wstring
     g_off.file = dir + L"logo-off.jpg";
     g_off.name = "gta6cr_logo_off";
     g_has_off = !off.empty();
+    g_cover_dir = dir;
+    g_cover_want.reset();
+    g_cover_have.reset();
+    g_cover_key = 0;
     // Made again from the user's pictures, which may have changed.
     DeleteFileW(g_on.file.c_str());
     DeleteFileW(g_off.file.c_str());
@@ -337,6 +435,7 @@ std::vector<uint64_t> logo_pictures_stations(LogFn log, const std::vector<std::w
         if (logos[i].empty() || GetFileAttributesW(logos[i].c_str()) == INVALID_FILE_ATTRIBUTES) continue;
         StationPicture& s = g_stations.emplace_back();
         s.name = "gta6cr_station_" + std::to_string(i);
+        s.index = (int)i;
         s.p.source = logos[i];
         s.p.file = dir + L"station-" + std::to_wstring(i) + L".jpg";
         s.p.name = s.name.c_str();
@@ -345,8 +444,15 @@ std::vector<uint64_t> logo_pictures_stations(LogFn log, const std::vector<std::w
         keys[i] = s.asset;
     }
     g_station_failed = 0;
+    g_cover_dir = dir;
     if (!g_stations.empty()) g_started = true;
     return keys;
+}
+
+void logo_cover(std::shared_ptr<const CoverImage> image, int station)
+{
+    g_cover_want = std::move(image);
+    g_cover_station = station;
 }
 
 bool logo_pictures_failed() { return g_started && g_ui_off; }
@@ -363,7 +469,10 @@ void logo_off_tick(double dt, bool off)
         g_ui_wait = 2.0;
         if (!get_ui()) return;
     }
+    cover_update();
     if (g_custom) show(off);
+    show_station_covers();
+    cover_release_old();
     // The stations of your own: one picture each (once). One VISE can't take shows Custom's logo instead.
     for (StationPicture& s : g_stations) {
         if (s.done) continue;
@@ -389,13 +498,21 @@ void logo_off_stop()
     g_started = false;
     if (!g_ui_ok) return;
     for (StationPicture& s : g_stations) {
+        if (s.cover) g_ui.picture_bind(g_ui.ctx, s.asset, 0);
         if (s.p.failed && s.done) g_ui.picture_bind(g_ui.ctx, s.asset, 0);
         if (s.p.key && g_ui.picture_release(g_ui.ctx, s.p.key) == VISE_OK) s.p.key = 0;
         if (!s.p.key) DeleteFileW(s.p.file.c_str());
     }
     g_stations.clear();
-    if (!g_custom) return;
     if (g_bound && g_ui.picture_bind(g_ui.ctx, kCustomLogoAsset, 0) == VISE_OK) g_bound = 0;
+    for (Picture& p : g_cover_pic) {
+        if (p.key && p.key != g_bound && g_ui.picture_release(g_ui.ctx, p.key) == VISE_OK) p.key = 0;
+        if (!p.key && !p.file.empty()) DeleteFileW(p.file.c_str());
+    }
+    g_cover_want.reset();
+    g_cover_have.reset();
+    g_cover_key = 0;
+    if (!g_custom) return;
     for (Picture* p : {&g_on, &g_off}) {
         g_release_tries = 0;
         while (p->key && !g_bound && g_release_tries++ < 4) {

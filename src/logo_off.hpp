@@ -14,14 +14,14 @@
 // deleted after.
 #pragma once
 
+#include "cover_art.hpp"
+
 #include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace fm {
-
-using LogFn = void (*)(const char* fmt, ...);
 
 // The low 64 bits of MurmurHash3 x64-128 (seed 0) of a name in lower case with '\' as '/': how the game keys
 // its UI textures, and how VISE keys its pictures.
@@ -90,6 +90,9 @@ std::vector<uint64_t> logo_pictures_stations(LogFn log, const std::vector<std::w
 // From the game's script thread, every tick: whether the off picture should show now. Does nothing until VISE's
 // game UI is there; checks 4 times a second.
 void logo_off_tick(double dt, bool off);
+// The playing song's cover for the wheel, shown in place of the logo of the station that plays (null: none).
+// station: 0 = Custom, n = your station n. Same thread as logo_off_tick, which applies it.
+void logo_cover(std::shared_ptr<const CoverImage> image, int station);
 // At the end: gives the logo back to the game (best effort: VISE takes pictures back only on the script thread).
 void logo_off_stop();
 

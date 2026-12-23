@@ -4875,6 +4875,8 @@ void VISE_CALL on_tick(void*, double dt)
             if (!fallback.empty()) key += "\x1f" + narrow(fallback);
             o.np_cover = g_cover.tick(key, file, np.art, what, fallback);
         }
+        // The same picture on the wheel, over the logo of the station that plays.
+        fm::logo_cover(o.np_cover, x_here() ? g_cur_x + 1 : 0);
         // A card can start later in this tick than the wheel sample.
         // Track the real session even with Show Controls disabled, including
         // the exit animation, so no radar is inserted under a fading legend.
